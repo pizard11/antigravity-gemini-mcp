@@ -103,17 +103,25 @@ def get_active_hub() -> Dict[str, Any]:
     return hubs[0]
 
 
-def call_ls_rpc_on_hub(hub: Dict[str, Any], method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def call_connect_rpc_on_hub(
+    hub: Dict[str, Any],
+    service: str,
+    method: str,
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Call a Connect HTTP+JSON RPC method on a specific Antigravity hub."""
     port = hub["httpPort"]
     token = hub["csrfToken"]
-    url = f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}"
+    url = f"http://127.0.0.1:{port}/{service}/{method}"
     req = urllib.request.Request(
         url,
         method="POST",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
             "x-codeium-csrf-token": token,
+            "x-antigravity-csrf-token": token,
         },
     )
     try:
@@ -127,6 +135,15 @@ def call_ls_rpc_on_hub(hub: Dict[str, Any], method: str, payload: Dict[str, Any]
         raise HTTPException(status_code=500, detail=f"引擎通信异常: {e}")
 
 
+def call_ls_rpc_on_hub(hub: Dict[str, Any], method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    return call_connect_rpc_on_hub(
+        hub,
+        "exa.language_server_pb.LanguageServerService",
+        method,
+        payload,
+    )
+
+
 def call_ls_rpc(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     return call_ls_rpc_on_hub(get_active_hub(), method, payload)
 
@@ -137,11 +154,38 @@ def _normalize_win_path(p: str) -> str:
     return os.path.normpath(p).rstrip("\\/").lower()
 
 
-def find_hub_for_project(project_path: Optional[str]) -> Optional[Dict[str, Any]]:
+def find_project_id_on_hub(hub: Dict[str, Any], project_path: str) -> Optional[str]:
+    """Resolve an existing Antigravity project ID matching project_path via ListProjects/ReadProjects."""
+    target = _normalize_win_path(os.path.realpath(project_path))
+    if not target:
+        return None
+    try:
+        lp = call_ls_rpc_on_hub(hub, "ListProjects", {})
+        pids = [pid for pid in (lp.get("projectIds") or []) if pid and pid != "outside-of-project"]
+        if not pids:
+            return None
+        rp = call_ls_rpc_on_hub(hub, "ReadProjects", {"ids": pids})
+        for proj in rp.get("projects") or []:
+            resources = (proj.get("projectResources") or {}).get("resources") or []
+            for res in resources:
+                uri = res.get("folderUri") or (res.get("gitFolder") or {}).get("folderUri") or ""
+                wpath = _normalize_win_path(uri_to_win_path(uri))
+                if wpath and wpath == target:
+                    return proj.get("id") or None
+    except Exception:
+        return None
+    return None
+
+
+def find_hub_for_project(
+    project_path: Optional[str],
+    hubs: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
     target = _normalize_win_path(project_path or "")
     if not target:
         return None
-    for hub in get_all_active_hubs():
+    candidates = hubs if hubs is not None else get_all_active_hubs()
+    for hub in candidates:
         try:
             live_data = call_ls_rpc_on_hub(hub, "GetAllCascadeTrajectories", {})
             for info in live_data.get("trajectorySummaries", {}).values():
@@ -279,22 +323,66 @@ def ping(_: None = Depends(verify_token)):
     }
 
 
+def _is_within_workspace_roots(target_path: Path, roots: List[str]) -> bool:
+    if not roots:
+        return False
+    target_real = os.path.normcase(os.path.realpath(str(target_path)))
+    for root in roots:
+        if not root or not str(root).strip():
+            continue
+        root_real = os.path.normcase(os.path.realpath(os.path.expanduser(str(root).strip())))
+        try:
+            if os.path.commonpath([root_real, target_real]) == root_real:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def get_models_and_quota() -> Dict[str, Any]:
+    data = call_ls_rpc("GetCascadeModelConfigData", {})
+    default_model_id = (
+        ((data.get("defaultOverrideModelConfig") or {}).get("modelOrAlias") or {}).get("model", "")
+        or ""
+    ).strip()
+    models: List[Dict[str, Any]] = []
+    for m in data.get("clientModelConfigs", []):
+        label = (m.get("label") or "").strip()
+        model_or_alias = m.get("modelOrAlias") or {}
+        mid = (model_or_alias.get("model") or model_or_alias.get("alias") or "").strip()
+        quota_info = m.get("quotaInfo") or {}
+        rem_frac = quota_info.get("remainingFraction")
+        rem_frac_val = 1.0 if rem_frac is None else float(rem_frac)
+        if label and mid:
+            entry: Dict[str, Any] = {
+                "id": mid,
+                "label": label,
+                "remainingFraction": rem_frac_val,
+                "quota_percent": round(rem_frac_val * 100.0, 1),
+                "is_default": bool(default_model_id and mid == default_model_id),
+            }
+            if quota_info.get("resetTime"):
+                entry["resetTime"] = quota_info["resetTime"]
+            models.append(entry)
+    return {
+        "models": models,
+        "default_model_id": default_model_id,
+    }
+
+
 @app.get("/api/models")
 def list_models(_: None = Depends(verify_token)):
     try:
-        data = call_ls_rpc("GetCascadeModelConfigData", {})
-        models = []
-        for m in data.get("clientModelConfigs", []):
-            label = m.get("label", "")
-            mid = m.get("modelOrAlias", {}).get("model", "")
-            quota = m.get("quotaInfo", {}).get("remainingFraction", 1.0)
-            if label and mid:
-                models.append({
-                    "id": mid,
-                    "name": f"{label} ({int(quota * 100)}%)",
-                    "shortName": label,
-                    "quota": int(quota * 100),
-                })
+        live = get_models_and_quota()
+        models = [
+            {
+                "id": m["id"],
+                "name": f"{m['label']} ({int(m['remainingFraction'] * 100)}%)",
+                "shortName": m["label"],
+                "quota": int(m["remainingFraction"] * 100),
+            }
+            for m in live.get("models", [])
+        ]
         if models:
             return {"models": models}
     except Exception:
@@ -367,14 +455,21 @@ def list_projects(_: None = Depends(verify_token)):
 @app.post("/api/projects")
 def create_project(req: CreateProjectReq, _: None = Depends(verify_token)):
     name = req.name.strip().replace("/", "_").replace("\\", "_")
-    if not name or name in (".", ".."):
+    if not name or name in (".", "..") or ".." in name:
         raise HTTPException(status_code=400, detail="项目名称不合法")
     cfg = load_config()
     roots = cfg.get("workspace_roots", [])
-    root = req.root_path or (roots[0] if roots else r"D:\YourWorkspace")
-    target = Path(root) / name
+    if not roots:
+        raise HTTPException(status_code=403, detail="未配置 workspace_roots")
+    root = req.root_path or roots[0]
+    root_path = Path(os.path.realpath(root))
+    if not _is_within_workspace_roots(root_path, roots):
+        raise HTTPException(status_code=403, detail="目标目录不在 workspace_roots 允许范围内")
+    target = Path(os.path.realpath(str(root_path / name)))
+    if not _is_within_workspace_roots(target, roots):
+        raise HTTPException(status_code=403, detail="项目路径越界")
     target.mkdir(parents=True, exist_ok=True)
-    return {"ok": True, "name": name, "path": str(target.resolve())}
+    return {"ok": True, "name": name, "path": str(target)}
 
 
 @app.get("/api/conversations")
@@ -448,8 +543,22 @@ def create_conversation(req: CreateConversationReq, _: None = Depends(verify_tok
         raise HTTPException(status_code=400, detail="指令内容不能为空")
 
     target_project = (req.project_path or "").strip()
-    matched_hub = find_hub_for_project(target_project) if target_project else None
+    hubs = get_all_active_hubs()
+    if not hubs:
+        raise HTTPException(status_code=503, detail="未检测到运行中的 Antigravity 服务，请确认桌面端已启动")
+    matched_hub = find_hub_for_project(target_project, hubs=hubs) if target_project else None
+    target_hub = matched_hub or hubs[0]
+
+    workspace_uri = ""
+    project_id = ""
     if target_project:
+        real_proj = os.path.realpath(target_project)
+        if not os.path.isdir(real_proj):
+            raise HTTPException(status_code=400, detail=f"项目目录不存在: {target_project}")
+        target_project = real_proj
+        workspace_uri = Path(real_proj).as_uri()
+        project_id = find_project_id_on_hub(target_hub, real_proj) or ""
+
         constraint = (
             f"[系统工作区约束：所有文件读写、检索与终端命令必须在 {target_project} 下执行，"
             f"禁止操作默认安装目录，无需单独回复确认，请直接执行以下任务] "
@@ -457,26 +566,66 @@ def create_conversation(req: CreateConversationReq, _: None = Depends(verify_tok
         if not prompt.startswith("[系统工作区约束"):
             prompt = constraint + prompt
 
-    # Windows cmd /c 传参遇到换行符会截断后续内容，统一折叠为单行空格
-    prompt = " ".join(prompt.splitlines()).strip()
+    start_payload: Dict[str, Any] = {
+        "source": "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE",
+    }
+    if workspace_uri:
+        start_payload["workspaceUris"] = [workspace_uri]
+    if project_id:
+        start_payload["projectEnvConfig"] = {"projectId": project_id}
 
-    args = ["new-conversation"]
-    if req.model:
-        args.append(f"--model={req.model}")
-    if req.title:
-        args.append(f"--title={req.title}")
-    args.append(prompt)
+    start_res = call_ls_rpc_on_hub(target_hub, "StartCascade", start_payload)
+    conv_id = str(start_res.get("cascadeId") or "").strip()
+    if not conv_id:
+        raise HTTPException(status_code=500, detail=f"StartCascade 未返回 cascadeId: {start_res}")
 
-    # If project_path is empty (standalone conversation), run in ANTIGRAVITY_HOME/scratch to keep outside workspace
-    cwd = target_project if target_project and os.path.isdir(target_project) else str(ANTIGRAVITY_HOME / "scratch")
-    os.makedirs(cwd, exist_ok=True)
-    res = run_agentapi(args, cwd=cwd, hub=matched_hub)
-    conv_id = res.get("response", {}).get("newConversation", {}).get("conversationId", "")
+    title = (req.title or "").strip()
+    if title:
+        try:
+            call_connect_rpc_on_hub(
+                target_hub,
+                "product.v1.ConversationService",
+                "UpdateConversation",
+                {"conversationId": conv_id, "annotations": {"title": title}},
+            )
+        except Exception:
+            pass
+
+    send_payload: Dict[str, Any] = {
+        "cascadeId": conv_id,
+        "items": [{"text": prompt}],
+    }
+    model_name = (req.model or "").strip()
+    if model_name:
+        requested_model = {"alias": model_name} if model_name.startswith("MODEL_ALIAS_") else {"model": model_name}
+        send_payload["cascadeConfig"] = {
+            "plannerConfig": {
+                "requestedModel": requested_model,
+            }
+        }
+
+    try:
+        send_res = call_ls_rpc_on_hub(target_hub, "SendUserCascadeMessage", send_payload)
+    except Exception:
+        try:
+            call_connect_rpc_on_hub(
+                target_hub,
+                "product.v1.ConversationService",
+                "DeleteConversation",
+                {"conversationId": conv_id},
+            )
+        except Exception:
+            pass
+        raise
+
     return {
         "ok": True,
         "conversationId": conv_id,
-        "routedHubPort": matched_hub.get("httpPort") if matched_hub else None,
-        "raw": res,
+        "routedHubPort": matched_hub.get("httpPort") if matched_hub else target_hub.get("httpPort"),
+        "projectId": project_id or None,
+        "workspaceUri": workspace_uri or None,
+        "method": "StartCascade",
+        "raw": {"startCascade": start_res, "sendUserCascadeMessage": send_res},
     }
 
 
@@ -816,6 +965,9 @@ app.include_router(
         stop_task_fn=stop_conversation,
         create_conv_req_cls=CreateConversationReq,
         send_msg_req_cls=SendMessageReq,
+        create_project_fn=create_project,
+        create_project_req_cls=CreateProjectReq,
+        get_models_fn=get_models_and_quota,
     )
 )
 

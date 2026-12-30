@@ -94,7 +94,7 @@ One lightweight local FastAPI gateway (`127.0.0.1:18900`) powers **both** mobile
 | `search_in_files` | Fast case-insensitive text search across a folder/file | `path`, `query`, `file_ext`, `max_results` |
 | `check_server_health` | Inspect active `hub_*.json` instances, PIDs, ports & running tasks | `detail` |
 
-- **Multi-window routing** by `project_path` (`hub_*.json` RPC + `agentapi.bat`), plus automatic newline folding so `cmd /c agentapi.bat` never truncates multi-line prompts.
+- **Native workspace attachment & multi-window routing** by `project_path`: `create_and_send_task` attaches new Antigravity conversations to their registered project workspace via native hub RPC calls (`StartCascade` with `workspaceUris` and `projectEnvConfig.projectId`) and returns `project_id` and `workspace_uri` in the dispatch receipt.
 
 ---
 

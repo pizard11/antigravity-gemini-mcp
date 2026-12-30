@@ -5,5 +5,10 @@
   "workspace_roots": [
     "D:\\YourWorkspace"
   ],
-  "default_model": "MODEL_PLACEHOLDER_M526"
+  "default_model": "MODEL_PLACEHOLDER_M526",
+  "model_tiers": {
+    "fast": "",
+    "default": "",
+    "strong": ""
+  }
 }

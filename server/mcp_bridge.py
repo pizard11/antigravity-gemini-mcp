@@ -9,6 +9,7 @@ import html
 import json
 import os
 import secrets
+import subprocess
 import time
 import urllib.parse
 from pathlib import Path
@@ -48,6 +49,194 @@ def _cleanup_recent_dispatches(now: Optional[float] = None) -> None:
     ]
     for key in expired:
         _RECENT_DISPATCHES.pop(key, None)
+
+
+def _resolve_workspace_roots(roots: Any) -> List[str]:
+    """Resolve configured workspace_roots to normalized real paths."""
+    if not isinstance(roots, (list, tuple)):
+        return []
+    resolved: List[str] = []
+    for root in roots:
+        raw = str(root or "").strip()
+        if not raw:
+            continue
+        expanded = os.path.expanduser(os.path.expandvars(raw))
+        resolved.append(os.path.normcase(os.path.realpath(expanded)))
+    return resolved
+
+
+def _is_within_workspace_roots(path_like: Any, roots: Any) -> bool:
+    """Return True iff path_like resolves (following symlinks/..) inside workspace_roots."""
+    resolved_roots = _resolve_workspace_roots(roots)
+    if not resolved_roots:
+        return False
+    target_real = os.path.normcase(os.path.realpath(str(path_like)))
+    for root_norm in resolved_roots:
+        try:
+            if os.path.commonpath([root_norm, target_real]) == root_norm:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _validate_workspace_path(
+    raw_path: str,
+    roots: Any,
+    *,
+    must_exist: bool = True,
+    require_dir: bool = False,
+    require_file: bool = False,
+) -> Path:
+    """Validate an absolute path strictly against workspace_roots (blocking .. and symlink escapes)."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        raise ValueError("path is required")
+    if not os.path.isabs(cleaned):
+        raise ValueError("Absolute path within workspace_roots is required")
+    resolved = Path(os.path.realpath(cleaned))
+    if not _is_within_workspace_roots(resolved, roots):
+        raise ValueError(f"Access denied: path '{cleaned}' is outside configured workspace_roots")
+    if must_exist and not resolved.exists():
+        raise ValueError(f"Path not found: {cleaned}")
+    if require_dir and not resolved.is_dir():
+        raise ValueError(f"Not a directory: {cleaned}")
+    if require_file and not resolved.is_file():
+        raise ValueError(f"File not found: {cleaned}")
+    return resolved
+
+
+def _is_sensitive_file(path_like: Any) -> bool:
+    """Block exposure of config, OAuth store, env files, ICA files, and private keys/certs."""
+    for candidate in (Path(str(path_like)), Path(os.path.realpath(str(path_like)))):
+        name = candidate.name.lower()
+        if name in ("config.json", "oauth_store.json"):
+            return True
+        if name.startswith(".env") or name.endswith(".env"):
+            return True
+        if name.endswith((".ica", ".pem", ".key")):
+            return True
+    return False
+
+
+def _score_model_for_tier(label: str, tier: str, remaining_fraction: float) -> float:
+    """Heuristic score for falling back from tier ('fast'/'default'/'strong') to discovered model labels."""
+    low = label.lower()
+    score = 100.0 if remaining_fraction > 0 else 0.0
+    score += max(0.0, min(remaining_fraction, 1.0)) * 5.0
+
+    if tier == "fast":
+        weights = (
+            ("flash", 50.0),
+            ("haiku", 45.0),
+            ("mini", 40.0),
+            ("lite", 35.0),
+            ("fast", 30.0),
+            ("nano", 25.0),
+            ("(low)", 10.0),
+            ("opus", -30.0),
+            ("ultra", -30.0),
+            ("(high)", -15.0),
+            ("thinking", -10.0),
+        )
+    elif tier == "strong":
+        weights = (
+            ("opus", 60.0),
+            ("ultra", 55.0),
+            ("(high)", 45.0),
+            ("thinking", 35.0),
+            ("pro", 30.0),
+            ("sonnet", 25.0),
+            ("hydrogen", 20.0),
+            ("max", 20.0),
+            ("flash", -30.0),
+            ("mini", -30.0),
+            ("lite", -30.0),
+            ("haiku", -25.0),
+        )
+    else:  # default
+        weights = (
+            ("medium", 35.0),
+            ("sonnet", 30.0),
+            ("pro", 25.0),
+            ("hydrogen", 25.0),
+            ("balanced", 20.0),
+            ("lite", -15.0),
+            ("nano", -15.0),
+        )
+
+    for kw, delta in weights:
+        if kw in low:
+            score += delta
+    return score
+
+
+def _resolve_model_selection(
+    requested_model: Optional[str],
+    cfg: Dict[str, Any],
+    live_data: Optional[Dict[str, Any]],
+    *,
+    empty_uses_default: bool,
+) -> Optional[str]:
+    """Resolve an exact model ID, label, or tier ('fast'/'default'/'strong') using config.json model_tiers and live models."""
+    raw = str(requested_model or "").strip()
+    tiers_cfg = cfg.get("model_tiers") if isinstance(cfg.get("model_tiers"), dict) else {}
+    models = (live_data or {}).get("models") or []
+    id_set = {str(m.get("id") or ""): m for m in models if m.get("id")}
+    label_to_id = {
+        str(m.get("label") or "").strip().lower(): str(m.get("id") or "")
+        for m in models
+        if m.get("label") and m.get("id")
+    }
+
+    def _match_id_or_label(candidate: str) -> str:
+        c = candidate.strip()
+        if c in id_set:
+            return c
+        if c.lower() in label_to_id:
+            return label_to_id[c.lower()]
+        return c
+
+    if not raw:
+        if not empty_uses_default:
+            return None
+        configured_default = str(tiers_cfg.get("default") or "").strip()
+        if configured_default:
+            return _match_id_or_label(configured_default)
+        return None
+
+    tier = raw.lower()
+    if tier in ("fast", "default", "strong"):
+        configured = str(tiers_cfg.get(tier) or "").strip()
+        if configured:
+            return _match_id_or_label(configured)
+
+        if tier == "default":
+            live_default = str((live_data or {}).get("default_model_id") or "").strip()
+            if live_default:
+                live_entry = id_set.get(live_default)
+                if not live_entry or float(live_entry.get("remainingFraction", 1.0)) > 0:
+                    return live_default
+            cfg_default = str(cfg.get("default_model") or "").strip()
+            if cfg_default and cfg_default in id_set:
+                return cfg_default
+
+        if models:
+            ranked = sorted(
+                models,
+                key=lambda m: _score_model_for_tier(
+                    str(m.get("label") or ""),
+                    tier,
+                    float(m.get("remainingFraction", 1.0)),
+                ),
+                reverse=True,
+            )
+            chosen_id = str(ranked[0].get("id") or "").strip()
+            if chosen_id:
+                return chosen_id
+        return None
+
+    return _match_id_or_label(raw)
 
 
 def _load_store() -> Dict[str, Any]:
@@ -152,6 +341,7 @@ def create_mcp_router(
     send_msg_req_cls: Any,
     create_project_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     create_project_req_cls: Any = None,
+    get_models_fn: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> APIRouter:
     router = APIRouter()
     _ensure_store()
@@ -249,11 +439,11 @@ def create_mcp_router(
     ) -> HTMLResponse:
         err_html = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ""
         page = f"""<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>反重力 MCP 授权</title>
+  <title>Antigravity MCP Authorization</title>
   <style>
     body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;}}
     .card{{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px;max-width:400px;width:100%;box-shadow:0 12px 32px rgba(0,0,0,.4);}}
@@ -269,8 +459,8 @@ def create_mcp_router(
 </head>
 <body>
   <div class="card">
-    <h2>连接反重力远程控制 (MCP)</h2>
-    <p>Gemini 请求授权访问你的云端 Antigravity 工作区、下发任务及读取执行结果。</p>
+    <h2>Connect Antigravity Remote Control (MCP)</h2>
+    <p>Gemini is requesting authorization to access your Antigravity workspaces, dispatch tasks, and read execution results.</p>
     {err_html}
     <form method="post" action="/oauth/authorize">
       <input type="hidden" name="client_id" value="{html.escape(client_id)}" />
@@ -279,9 +469,9 @@ def create_mcp_router(
       <input type="hidden" name="scope" value="{html.escape(scope)}" />
       <input type="hidden" name="code_challenge" value="{html.escape(code_challenge)}" />
       <input type="hidden" name="code_challenge_method" value="{html.escape(code_challenge_method)}" />
-      <label for="pwd">网关访问密码 (config.json auth_token)</label>
-      <input id="pwd" type="password" name="password" placeholder="请输入访问密码" required autofocus />
-      <button type="submit">确认授权并连接</button>
+      <label for="pwd">Gateway Access Token (config.json auth_token)</label>
+      <input id="pwd" type="password" name="password" placeholder="Enter access token" required autofocus />
+      <button type="submit">Authorize &amp; Connect</button>
     </form>
     <div class="meta">Client: {html.escape(client_id)}</div>
   </div>
@@ -333,7 +523,7 @@ def create_mcp_router(
                 scope=scope,
                 code_challenge=code_challenge,
                 code_challenge_method=code_challenge_method,
-                error_msg="访问密码错误，请重试",
+                error_msg="Invalid access token. Please try again.",
             )
 
         store = _ensure_store()
@@ -524,7 +714,7 @@ def create_mcp_router(
                     "title": {"type": "string", "description": "Optional short title for the conversation."},
                     "model": {
                         "type": "string",
-                        "description": "Optional model tier or ID. Leave empty (or pass 'default') to auto-use the latest official default model. Pass 'fast' for small/quick tasks, or 'strong' for complex/heavy tasks. Do NOT guess model IDs.",
+                        "description": "Optional model tier ('default', 'fast', 'strong') or exact model ID (from get_models_and_quota). Leave empty to use configured default or official default.",
                     },
                     "wait_seconds": {"type": "integer", "description": "Optional short-polling wait in seconds (0-25, default 0). Total request duration (dispatch + polling) is strictly capped at 25s and always returns a receipt on deadline; retrying within 180s auto-claims the existing task without duplicate dispatch."},
                 },
@@ -542,7 +732,7 @@ def create_mcp_router(
                     "content": {"type": "string", "description": "Follow-up prompt or instruction."},
                     "model": {
                         "type": "string",
-                        "description": "Optional model tier ('default', 'fast', 'strong') or ID. Usually leave empty to keep the conversation's current model.",
+                        "description": "Optional model tier ('default', 'fast', 'strong') or exact model ID (from get_models_and_quota). Leave empty to keep the conversation's current model.",
                     },
                     "wait_seconds": {"type": "integer", "description": "Optional short-polling wait in seconds (0-25, default 0). Total request duration is strictly capped at 25s with guaranteed receipt; retrying within 180s auto-claims the existing follow-up without duplicate send."},
                 },
@@ -639,6 +829,28 @@ def create_mcp_router(
                     "max_results": {"type": "integer", "description": "Max matches to return (default 30, max 80)."},
                 },
                 "required": ["path", "query"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        },
+        {
+            "name": "get_models_and_quota",
+            "description": "List live Antigravity model IDs, display labels, remainingFraction quota percentages, and configured model_tiers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        },
+        {
+            "name": "git_status_and_diff",
+            "description": "Read-only git status, current branch, diff --stat, and capped git diff for a project repository inside workspace_roots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string", "description": "Absolute project repository path (must be inside workspace_roots)."},
+                    "max_chars": {"type": "integer", "description": "Maximum characters of git diff to return (default 6000, max 30000)."},
+                },
+                "required": ["project_path"],
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         },
@@ -770,6 +982,23 @@ def create_mcp_router(
                 )
         return polled
 
+    async def _resolve_requested_model(requested_model: Optional[str], *, empty_uses_default: bool) -> Optional[str]:
+        cfg = load_config_fn() or {}
+        raw = str(requested_model or "").strip()
+        tiers_cfg = cfg.get("model_tiers") if isinstance(cfg.get("model_tiers"), dict) else {}
+        live_data: Optional[Dict[str, Any]] = None
+        if get_models_fn is not None and (raw or (empty_uses_default and tiers_cfg.get("default"))):
+            try:
+                live_data = await asyncio.to_thread(get_models_fn)
+            except Exception:
+                live_data = None
+        return _resolve_model_selection(
+            requested_model,
+            cfg,
+            live_data,
+            empty_uses_default=empty_uses_default,
+        )
+
     async def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if name == "list_projects":
             res = list_projects_fn(None)
@@ -787,7 +1016,18 @@ def create_mcp_router(
         if name == "create_and_send_task":
             req_start = time.monotonic()
             orig_prompt = str(args.get("prompt") or "").strip()
-            proj_path = str(args.get("project_path") or "").strip()
+            proj_path_raw = str(args.get("project_path") or "").strip()
+            proj_path = ""
+            if proj_path_raw:
+                cfg = load_config_fn() or {}
+                resolved_proj = _validate_workspace_path(
+                    proj_path_raw,
+                    cfg.get("workspace_roots", []),
+                    must_exist=True,
+                    require_dir=True,
+                )
+                proj_path = str(resolved_proj)
+            resolved_model = await _resolve_requested_model(args.get("model"), empty_uses_default=True)
             fp_key = _make_dispatch_fingerprint("create", proj_path.strip().lower(), orig_prompt)
             raw_prompt = orig_prompt
             if proj_path and raw_prompt and not raw_prompt.startswith("[系统工作区约束"):
@@ -799,6 +1039,7 @@ def create_mcp_router(
             wait_sec = max(0.0, min(float(args.get("wait_seconds") or 0), float(MAX_TOTAL_WAIT_SEC)))
 
             cid = ""
+            dispatch_res: Dict[str, Any] = {}
             deduplicated = False
             for _attempt in range(2):
                 pending_event: Optional[asyncio.Event] = None
@@ -857,12 +1098,12 @@ def create_mcp_router(
                 req = create_conv_req_cls(
                     prompt=raw_prompt,
                     title=args.get("title"),
-                    model=args.get("model"),
-                    project_path=args.get("project_path"),
+                    model=resolved_model,
+                    project_path=proj_path or None,
                 )
                 try:
-                    res = await asyncio.to_thread(create_conversation_fn, req, None)
-                    cid = str(res.get("conversationId") or "")
+                    dispatch_res = await asyncio.to_thread(create_conversation_fn, req, None)
+                    cid = str(dispatch_res.get("conversationId") or "")
                 except Exception:
                     async with _DISPATCH_LOCK:
                         if own_entry is not None and _RECENT_DISPATCHES.get(fp_key) is own_entry:
@@ -916,6 +1157,10 @@ def create_mcp_router(
                 "ok": True,
                 "status": "dispatched",
                 "conversation_id": cid,
+                "project_path": proj_path,
+                "project_id": str(dispatch_res.get("projectId") or ""),
+                "workspace_uri": str(dispatch_res.get("workspaceUri") or ""),
+                "model": resolved_model or "",
                 "note": (
                     f"Task dispatched asynchronously. Call get_task_result later "
                     f"(or pass wait_seconds<= {MAX_TOTAL_WAIT_SEC} for quick tasks; "
@@ -929,6 +1174,7 @@ def create_mcp_router(
             if not cid:
                 raise ValueError("conversation_id is required")
             content_raw = str(args.get("content") or "")
+            resolved_model = await _resolve_requested_model(args.get("model"), empty_uses_default=False)
             wait_sec = max(0.0, min(float(args.get("wait_seconds") or 0), float(MAX_TOTAL_WAIT_SEC)))
             fp_key = _make_dispatch_fingerprint("send", cid, content_raw.strip())
 
@@ -997,7 +1243,7 @@ def create_mcp_router(
 
                     req = send_msg_req_cls(
                         content=content_raw,
-                        model=args.get("model"),
+                        model=resolved_model,
                     )
                     res = await asyncio.to_thread(send_message_fn, cid, req, None)
                     method_name = str(res.get("method") or "")
@@ -1052,6 +1298,7 @@ def create_mcp_router(
                 "status": "dispatched",
                 "conversation_id": cid,
                 "method": method_name,
+                "model": resolved_model or "",
                 "note": (
                     f"Follow-up dispatched asynchronously. Call get_task_result later "
                     f"(or pass wait_seconds<={MAX_TOTAL_WAIT_SEC} for quick tasks; "
@@ -1097,15 +1344,35 @@ def create_mcp_router(
             return res
 
         if name == "list_files":
-            p = str(args.get("path") or "").strip()
-            if not p:
-                raise ValueError("path is required")
-            return list_files_fn(path=p, _=None)
+            cfg = load_config_fn() or {}
+            roots = cfg.get("workspace_roots", [])
+            resolved_dir = _validate_workspace_path(
+                str(args.get("path") or ""),
+                roots,
+                must_exist=True,
+                require_dir=True,
+            )
+            res = list_files_fn(path=str(resolved_dir), _=None)
+            entries = res.get("entries")
+            if isinstance(entries, list):
+                res["entries"] = [
+                    e for e in entries
+                    if isinstance(e, dict)
+                    and e.get("path")
+                    and _is_within_workspace_roots(e["path"], roots)
+                    and not _is_sensitive_file(e["path"])
+                ]
+            return res
 
         if name == "read_file_snippet":
-            p = Path(str(args.get("path") or "").strip())
+            cfg = load_config_fn() or {}
+            roots = cfg.get("workspace_roots", [])
+            raw_path = str(args.get("path") or "").strip()
+            p = _validate_workspace_path(raw_path, roots, must_exist=False)
+            if _is_sensitive_file(raw_path) or _is_sensitive_file(p):
+                raise ValueError(f"Access denied: reading sensitive file '{p.name}' is blocked")
             if not p.exists() or not p.is_file():
-                raise ValueError(f"File not found: {p}")
+                raise ValueError(f"File not found: {raw_path}")
             start = max(1, int(args.get("start_line") or 1))
             end = int(args.get("end_line") or (start + 199))
             end = min(end, start + 199)
@@ -1118,7 +1385,7 @@ def create_mcp_router(
                         break
                     lines.append(f"{idx}: {line.rstrip()}")
             return {
-                "path": str(p.resolve()),
+                "path": str(p),
                 "start_line": start,
                 "end_line": start + len(lines) - 1 if lines else start,
                 "content": "\n".join(lines),
@@ -1138,19 +1405,38 @@ def create_mcp_router(
             if create_project_fn is None or create_project_req_cls is None:
                 raise ValueError("create_project is not enabled on this server")
             proj_name = str(args.get("name") or "").strip()
-            if not proj_name:
-                raise ValueError("name is required")
-            root_path = args.get("root_path")
-            req = create_project_req_cls(name=proj_name, root_path=root_path)
+            if not proj_name or proj_name in (".", "..") or any(sep in proj_name for sep in ("/", "\\", "..")):
+                raise ValueError("Invalid project name")
+            cfg = load_config_fn() or {}
+            roots = cfg.get("workspace_roots", [])
+            resolved_roots = _resolve_workspace_roots(roots)
+            if not resolved_roots:
+                raise ValueError("Access denied: workspace_roots is not configured")
+            root_arg = str(args.get("root_path") or "").strip()
+            base_root = _validate_workspace_path(
+                root_arg if root_arg else str(roots[0]),
+                roots,
+                must_exist=True,
+                require_dir=True,
+            )
+            target_proj = Path(os.path.realpath(str(base_root / proj_name)))
+            if not _is_within_workspace_roots(target_proj, roots):
+                raise ValueError("Access denied: target project path escapes workspace_roots")
+            req = create_project_req_cls(name=proj_name, root_path=str(base_root))
             return create_project_fn(req, None)
 
         if name == "search_in_files":
-            target = Path(str(args.get("path") or "").strip())
+            cfg = load_config_fn() or {}
+            roots = cfg.get("workspace_roots", [])
+            raw_path = str(args.get("path") or "").strip()
+            target = _validate_workspace_path(raw_path, roots, must_exist=False)
             query = str(args.get("query") or "").strip()
             if not query:
                 raise ValueError("query is required")
+            if _is_sensitive_file(raw_path) or _is_sensitive_file(target):
+                raise ValueError(f"Access denied: searching sensitive file '{target.name}' is blocked")
             if not target.exists():
-                raise ValueError(f"Path not found: {target}")
+                raise ValueError(f"Path not found: {raw_path}")
             ext = str(args.get("file_ext") or "").strip().lower()
             if ext and not ext.startswith("."):
                 ext = "." + ext
@@ -1163,14 +1449,21 @@ def create_mcp_router(
                 scanned_files = 0
                 truncated = False
 
-                files_iter = [target] if target.is_file() else []
+                files_iter: List[Path] = [target] if target.is_file() else []
                 if target.is_dir():
-                    for root, dirs, files in os.walk(target):
-                        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".git")]
+                    for root, dirs, files in os.walk(target, followlinks=False):
+                        dirs[:] = [
+                            d for d in dirs
+                            if d not in skip_dirs
+                            and not d.startswith(".git")
+                            and _is_within_workspace_roots(Path(root) / d, roots)
+                        ]
                         for fn in files:
                             files_iter.append(Path(root) / fn)
 
                 for fp in files_iter:
+                    if _is_sensitive_file(fp) or not _is_within_workspace_roots(fp, roots):
+                        continue
                     if ext and fp.suffix.lower() != ext:
                         continue
                     try:
@@ -1184,7 +1477,7 @@ def create_mcp_router(
                             for line_no, line in enumerate(f, 1):
                                 if q_low in line.lower():
                                     matches.append({
-                                        "path": str(fp),
+                                        "path": str(Path(os.path.realpath(str(fp)))),
                                         "line": line_no,
                                         "text": line.strip()[:240],
                                     })
@@ -1209,6 +1502,89 @@ def create_mcp_router(
                 }
 
             return await asyncio.to_thread(_do_search)
+
+        if name == "get_models_and_quota":
+            if get_models_fn is None:
+                raise ValueError("get_models_and_quota is not enabled on this server")
+            data = await asyncio.to_thread(get_models_fn)
+            cfg = load_config_fn() or {}
+            tiers = cfg.get("model_tiers") if isinstance(cfg.get("model_tiers"), dict) else {}
+            models = data.get("models", [])
+            return {
+                "ok": True,
+                "count": len(models),
+                "default_model_id": data.get("default_model_id", ""),
+                "model_tiers": tiers,
+                "models": models,
+            }
+
+        if name == "git_status_and_diff":
+            cfg = load_config_fn() or {}
+            roots = cfg.get("workspace_roots", [])
+            repo_dir = _validate_workspace_path(
+                str(args.get("project_path") or ""),
+                roots,
+                must_exist=True,
+                require_dir=True,
+            )
+            max_chars = max(200, min(int(args.get("max_chars") or 6000), 30000))
+
+            def _run_git(git_args: List[str]) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    ["git", "-C", str(repo_dir)] + git_args,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                )
+
+            def _inspect_git() -> Dict[str, Any]:
+                chk = _run_git(["rev-parse", "--is-inside-work-tree"])
+                if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
+                    raise ValueError(f"Not a git repository: {repo_dir}")
+
+                branch_proc = _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+                if branch_proc.returncode == 0:
+                    branch = branch_proc.stdout.strip()
+                else:
+                    show_proc = _run_git(["branch", "--show-current"])
+                    branch = show_proc.stdout.strip() if show_proc.returncode == 0 and show_proc.stdout.strip() else "HEAD (unborn)"
+
+                status_proc = _run_git(["status", "-s", "--untracked-files=normal"])
+                status_out = status_proc.stdout.rstrip() if status_proc.returncode == 0 else status_proc.stderr.strip()
+
+                stat_proc = _run_git(["diff", "--stat", "--no-color"])
+                diff_stat = stat_proc.stdout.rstrip() if stat_proc.returncode == 0 else stat_proc.stderr.strip()
+
+                exclude_globs = [
+                    ":(exclude)*.png", ":(exclude)*.jpg", ":(exclude)*.jpeg", ":(exclude)*.gif",
+                    ":(exclude)*.webp", ":(exclude)*.ico", ":(exclude)*.pdf", ":(exclude)*.zip",
+                    ":(exclude)*.tar", ":(exclude)*.gz", ":(exclude)*.7z", ":(exclude)*.exe",
+                    ":(exclude)*.dll", ":(exclude)*.so", ":(exclude)*.dylib", ":(exclude)*.bin",
+                    ":(exclude)*.db", ":(exclude)*.sqlite", ":(exclude)*.sqlite3", ":(exclude)*.pyc",
+                    ":(exclude)*.whl", ":(exclude)*.jar", ":(exclude)*.apk", ":(exclude)*.aab",
+                ]
+                diff_proc = _run_git(["diff", "--no-color", "--no-ext-diff", "--", "."] + exclude_globs)
+                diff_raw = diff_proc.stdout if diff_proc.returncode == 0 else diff_proc.stderr.strip()
+                diff_truncated = len(diff_raw) > max_chars
+                diff_out = diff_raw[:max_chars] if diff_truncated else diff_raw
+                if diff_truncated:
+                    diff_out += f"\n... [diff truncated at {max_chars} of {len(diff_raw)} chars]"
+
+                return {
+                    "ok": True,
+                    "project_path": str(repo_dir),
+                    "branch": branch,
+                    "status": status_out,
+                    "diff_stat": diff_stat,
+                    "diff": diff_out,
+                    "diff_truncated": diff_truncated,
+                    "diff_total_chars": len(diff_raw),
+                    "max_chars": max_chars,
+                }
+
+            return await asyncio.to_thread(_inspect_git)
 
         raise ValueError(f"Unknown tool: {name}")
 
@@ -1244,12 +1620,12 @@ def create_mcp_router(
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "antigravity-remote-mcp", "version": "1.0.0"},
                     "instructions": (
-                        "Antigravity Remote MCP Server. For quick tasks, pass wait_seconds (0-25) to "
-                        "create_and_send_task / send_message / get_task_result — total request duration is strictly capped at 25s "
+                        "Antigravity Remote MCP Server. Use get_models_and_quota to inspect live model IDs and quota percentages, and git_status_and_diff for read-only repo inspection. "
+                        "For quick tasks, pass wait_seconds (0-25) to create_and_send_task / send_message / get_task_result — total request duration is strictly capped at 25s "
                         "and always returns a structured receipt if still running to prevent client timeouts. "
                         "Retrying the same create_and_send_task or send_message within 180s automatically claims and resumes the existing task via fingerprint deduplication without duplicate dispatch. "
                         "For long tasks, leave wait_seconds=0 to return conversation_id immediately and poll later with get_task_result. "
-                        "In create_and_send_task, leave model empty for the latest official default, or pass 'fast' / 'strong' based on task complexity."
+                        "In create_and_send_task / send_message, pass an exact model ID or tier ('fast', 'default', 'strong'), or leave empty for default."
                     ),
                 },
             }
